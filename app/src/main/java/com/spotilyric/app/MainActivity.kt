@@ -19,6 +19,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,6 +38,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -43,8 +47,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -52,29 +54,45 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.LongState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -84,6 +102,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.palette.graphics.Palette
 import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
@@ -238,9 +257,14 @@ private fun LyricsScreen(
     val mediaState by MediaStateHolder.state.collectAsStateWithLifecycle()
     val isOverlayRunning by OverlayStateHolder.isRunning.collectAsStateWithLifecycle()
     val syncOffsetMs by SyncOffsetStore.offsetMs.collectAsStateWithLifecycle()
-    var lyricsResult by remember { mutableStateOf<LyricsResult?>(null) }
-    var isLoading by remember { mutableStateOf(false) }
-    var currentPositionMs by remember { mutableLongStateOf(0L) }
+    var lyricsResult by remember(mediaState.title, mediaState.artist, mediaState.album) {
+        mutableStateOf<LyricsResult?>(null)
+    }
+    var isLoading by remember(mediaState.title, mediaState.artist, mediaState.album) {
+        mutableStateOf(mediaState.title.isNotBlank())
+    }
+    val position = remember { mutableLongStateOf(0L) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     var retryKey by remember { mutableIntStateOf(0) }
     var paletteColors by remember { mutableStateOf(defaultPalette) }
 
@@ -264,17 +288,26 @@ private fun LyricsScreen(
         isLoading = false
     }
 
-    LaunchedEffect(Unit) {
-        while (isActive) {
-            currentPositionMs = MediaStateHolder.state.value.interpolatedPositionMs()
-            delay(100L)
+    LaunchedEffect(mediaState, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            position.longValue = mediaState.interpolatedPositionMs()
+            if (mediaState.isPlaying) while (isActive) {
+                withFrameNanos { position.longValue = mediaState.interpolatedPositionMs() }
+            }
         }
     }
 
-    val lines = (lyricsResult as? LyricsResult.Synced)?.lines.orEmpty()
-    val lyricPositionMs = (currentPositionMs + syncOffsetMs).coerceAtLeast(0L)
-    val activeIndex = remember(lines, lyricPositionMs) {
-        lines.indexOfLast { lyricPositionMs >= it.startTimeMs }
+    val synchronized = lyricsResult as? LyricsResult.Synced
+    val lines = synchronized?.lines.orEmpty()
+    val plain = synchronized?.hasTiming == false
+    val activeIndex by remember(lines, syncOffsetMs, plain) {
+        derivedStateOf {
+            if (plain) -1 else {
+                val playbackMs = position.longValue + syncOffsetMs
+                val index = lines.binarySearchBy(playbackMs) { it.startTimeMs }
+                if (index >= 0) index else -index - 2
+            }
+        }
     }
     val listState = rememberLazyListState()
 
@@ -285,8 +318,8 @@ private fun LyricsScreen(
             .statusBarsPadding()
             .navigationBarsPadding(),
     ) {
-        val compact = maxHeight < 560.dp
-        val centerPadding = (maxHeight / 2 - if (compact) 28.dp else 36.dp).coerceAtLeast(72.dp)
+        val compact = maxWidth > maxHeight && maxHeight < 620.dp
+        val centerPadding = (maxHeight / 2 - 16.dp).coerceAtLeast(0.dp)
 
         StaticAlbumBackground(paletteColors)
 
@@ -310,19 +343,26 @@ private fun LyricsScreen(
                 onAction = { retryKey++ },
             )
             lines.isNotEmpty() -> {
-                LaunchedEffect(activeIndex, lines) {
-                    if (activeIndex in lines.indices) listState.animateScrollToItem(activeIndex)
+                LaunchedEffect(activeIndex, lines, maxHeight) {
+                    if (activeIndex !in lines.indices) return@LaunchedEffect
+                    if (listState.layoutInfo.visibleItemsInfo.none { it.index == activeIndex }) {
+                        listState.animateScrollToItem(activeIndex)
+                    }
+                    val layout = listState.layoutInfo
+                    val row = layout.visibleItemsInfo.firstOrNull { it.index == activeIndex } ?: return@LaunchedEffect
+                    val center = (layout.viewportStartOffset + layout.viewportEndOffset) / 2f
+                    listState.animateScrollBy(row.offset + row.size / 2f - center)
                 }
                 LazyColumn(
                     state = listState,
                     contentPadding = PaddingValues(
-                        start = if (compact) 28.dp else 26.dp,
-                        top = centerPadding,
-                        end = if (compact) 28.dp else 26.dp,
-                        bottom = centerPadding,
+                        start = 24.dp,
+                        top = if (plain) 74.dp else centerPadding,
+                        end = 24.dp,
+                        bottom = if (plain) 120.dp else centerPadding,
                     ),
-                    verticalArrangement = Arrangement.spacedBy(if (compact) 19.dp else 26.dp),
-                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(if (compact) 17.dp else (maxHeight * 0.044f).coerceIn(19.dp, 33.dp)),
+                    modifier = Modifier.align(Alignment.Center).widthIn(max = 768.dp).fillMaxSize(),
                 ) {
                     itemsIndexed(
                         items = lines,
@@ -330,19 +370,13 @@ private fun LyricsScreen(
                     ) { index, line ->
                         val isActive = index == activeIndex
                         val distance = if (activeIndex >= 0) abs(index - activeIndex) else Int.MAX_VALUE
-                        val progress = when {
-                            isActive -> {
-                                val span = (line.endTimeMs - line.startTimeMs).coerceAtLeast(300L)
-                                ((lyricPositionMs - line.startTimeMs).toFloat() / span).coerceIn(0f, 1f)
-                            }
-                            index < activeIndex -> 1f
-                            else -> 0f
-                        }
                         LyricRow(
-                            text = line.text,
+                            line = line,
                             isActive = isActive,
                             distance = distance,
-                            progress = progress,
+                            position = position,
+                            syncOffsetMs = syncOffsetMs,
+                            plain = plain,
                             compact = compact,
                             onClick = { MediaStateHolder.seekTo(line.startTimeMs - syncOffsetMs) },
                         )
@@ -356,13 +390,13 @@ private fun LyricsScreen(
             isOverlayRunning = isOverlayRunning,
             compact = compact,
             onOverlayClick = if (isOverlayRunning) onStopOverlay else onRequestOverlay,
-            modifier = Modifier.align(Alignment.TopCenter),
+            modifier = Modifier.align(Alignment.TopCenter).widthIn(max = 768.dp),
         )
         BottomControls(
             mediaState = mediaState,
-            currentPositionMs = currentPositionMs,
+            position = position,
             compact = compact,
-            modifier = Modifier.align(Alignment.BottomCenter),
+            modifier = Modifier.align(Alignment.BottomCenter).widthIn(max = 768.dp),
         )
     }
 }
@@ -453,21 +487,24 @@ private fun TopTrackHeader(
 
 @Composable
 private fun LyricRow(
-    text: String,
+    line: LyricLine,
     isActive: Boolean,
     distance: Int,
-    progress: Float,
+    position: LongState,
+    syncOffsetMs: Long,
+    plain: Boolean,
     compact: Boolean,
     onClick: () -> Unit,
 ) {
     val scale by animateFloatAsState(
-        targetValue = if (isActive) 1f else 0.97f,
+        targetValue = if (isActive || plain) 1f else 0.97f,
         animationSpec = spring(dampingRatio = 0.82f, stiffness = 180f),
         label = "lyricScale",
     )
     val rowAlpha by animateFloatAsState(
         targetValue = when {
             isActive -> 1f
+            plain -> 0.86f
             distance == 1 -> 0.43f
             distance == 2 -> 0.25f
             else -> 0.14f
@@ -475,27 +512,12 @@ private fun LyricRow(
         label = "lyricAlpha",
     )
     val blurRadius = when {
-        isActive -> 0.dp
+        isActive || plain -> 0.dp
         distance == 1 -> 0.5.dp
         distance == 2 -> 1.5.dp
         else -> 2.5.dp
     }
-    val textBrush = if (isActive) {
-        val stop = progress.coerceIn(0.01f, 0.91f)
-        Brush.horizontalGradient(
-            0f to Color.White,
-            stop to Color.White,
-            (stop + 0.08f).coerceAtMost(0.99f) to Color.White.copy(alpha = 0.38f),
-            1f to Color.White.copy(alpha = 0.38f),
-        )
-    } else {
-        SolidColor(Color.White)
-    }
-
-    Text(
-        text = text,
-        style = TextStyle(
-            brush = textBrush,
+    val style = TextStyle(
             fontSize = if (isActive) {
                 if (compact) 32.sp else 38.sp
             } else {
@@ -508,7 +530,8 @@ private fun LyricRow(
                 if (compact) 29.sp else 35.sp
             },
             letterSpacing = (-0.5).sp,
-        ),
+    )
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .graphicsLayer {
@@ -518,27 +541,82 @@ private fun LyricRow(
             }
             .alpha(rowAlpha)
             .blur(blurRadius)
-            .clickable(
+            .then(if (plain) Modifier else Modifier.clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClick = onClick,
-            ),
-    )
+            )),
+    ) {
+        Text(line.text, style = style, color = if (isActive) Color.White.copy(alpha = 0.38f) else Color.White)
+        if (isActive) {
+            Text(
+                text = line.text,
+                style = style,
+                color = Color.White,
+                modifier = Modifier.matchParentSize().clearAndSetSemantics {}
+                    .drawWithContent {
+                        val span = (line.endTimeMs - line.startTimeMs).coerceAtLeast(1L)
+                        val progress = ((position.longValue + syncOffsetMs - line.startTimeMs).toFloat() / span)
+                            .coerceIn(0f, 1f)
+                        clipRect(right = size.width * progress) { this@drawWithContent.drawContent() }
+                    },
+            )
+        }
+    }
 }
 
 @Composable
 private fun BottomControls(
     mediaState: NowPlayingState,
-    currentPositionMs: Long,
+    position: LongState,
     compact: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val progress = if (mediaState.durationMs > 0L) {
-        (currentPositionMs.toFloat() / mediaState.durationMs).coerceIn(0f, 1f)
-    } else 0f
-    var dragProgress by remember { mutableFloatStateOf(progress) }
-    var isDragging by remember { mutableStateOf(false) }
-    LaunchedEffect(progress, isDragging) { if (!isDragging) dragProgress = progress }
+    val duration = mediaState.durationMs
+    val canSeek = duration > 0L
+    var scrubFraction by remember(mediaState.title, mediaState.artist, duration) { mutableFloatStateOf(-1f) }
+    var pendingSeekMs by remember(mediaState.title, mediaState.artist, duration) { mutableLongStateOf(-1L) }
+    LaunchedEffect(pendingSeekMs) {
+        if (pendingSeekMs >= 0) {
+            delay(450L)
+            pendingSeekMs = -1L
+        }
+    }
+    fun seek(fraction: Float) {
+        if (!canSeek) return
+        pendingSeekMs = (fraction.coerceIn(0f, 1f) * duration).toLong()
+        scrubFraction = -1f
+        MediaStateHolder.seekTo(pendingSeekMs)
+    }
+    val seekAction by rememberUpdatedState<(Float) -> Unit>(::seek)
+    fun displayPosition(): Long = when {
+        scrubFraction >= 0f -> (scrubFraction * duration).toLong()
+        pendingSeekMs >= 0L -> pendingSeekMs
+        else -> position.longValue
+    }
+    val elapsedSeconds by remember(position, mediaState.title, mediaState.artist, duration) {
+        derivedStateOf { displayPosition() / 1000L }
+    }
+    val trackInput = if (canSeek) {
+        Modifier.pointerInput(mediaState.title, mediaState.artist, duration) {
+            detectTapGestures { seekAction(it.x / size.width) }
+        }.pointerInput(mediaState.title, mediaState.artist, duration) {
+            detectDragGestures(
+                onDragStart = { scrubFraction = (it.x / size.width).coerceIn(0f, 1f) },
+                onDragEnd = { seekAction(scrubFraction) },
+                onDragCancel = { scrubFraction = -1f },
+            ) { change, _ ->
+                scrubFraction = (change.position.x / size.width).coerceIn(0f, 1f)
+                change.consume()
+            }
+        }.semantics {
+            contentDescription = "재생 위치"
+            progressBarRangeInfo = ProgressBarRangeInfo(
+                (displayPosition().toFloat() / duration).coerceIn(0f, 1f), 0f..1f,
+            )
+            setProgress { seekAction(it); true }
+        }
+    } else Modifier
 
     Column(
         modifier = modifier
@@ -546,57 +624,70 @@ private fun BottomControls(
             .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xE8121214))))
             .padding(horizontal = if (compact) 20.dp else 24.dp, vertical = if (compact) 4.dp else 10.dp),
     ) {
-        Slider(
-            value = dragProgress,
-            onValueChange = {
-                isDragging = true
-                dragProgress = it
-            },
-            onValueChangeFinished = {
-                MediaStateHolder.seekTo((dragProgress * mediaState.durationMs).toLong())
-                isDragging = false
-            },
-            enabled = mediaState.durationMs > 0L,
-            colors = SliderDefaults.colors(
-                thumbColor = Color.White,
-                activeTrackColor = Color.White.copy(alpha = 0.9f),
-                inactiveTrackColor = Color.White.copy(alpha = 0.2f),
-                disabledThumbColor = Color.Transparent,
-                disabledActiveTrackColor = Color.White.copy(alpha = 0.12f),
-                disabledInactiveTrackColor = Color.White.copy(alpha = 0.12f),
-            ),
-            modifier = Modifier.fillMaxWidth().height(if (compact) 20.dp else 28.dp),
-        )
-        if (!compact) {
+        Canvas(Modifier.fillMaxWidth().height(20.dp).then(trackInput)) {
+            val y = size.height / 2f
+            val stroke = 2.dp.toPx()
+            val fraction = if (canSeek) (displayPosition().toFloat() / duration).coerceIn(0f, 1f) else 0f
+            drawLine(Color.White.copy(alpha = 0.23f), Offset(0f, y), Offset(size.width, y), stroke, StrokeCap.Round)
+            if (fraction > 0f) {
+                val end = Offset(size.width * fraction, y)
+                drawLine(Color.White, Offset(0f, y), end, stroke, StrokeCap.Round)
+                if (scrubFraction >= 0f) drawCircle(Color.White, 4.dp.toPx(), end)
+            }
+        }
+        if (!compact && canSeek) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(formatTime(currentPositionMs), color = Color.White.copy(alpha = 0.38f), fontSize = 11.sp)
-                Text(formatTime(mediaState.durationMs), color = Color.White.copy(alpha = 0.38f), fontSize = 11.sp)
+                Text(formatTime(elapsedSeconds * 1000L), color = Color.White.copy(alpha = 0.39f), fontSize = 11.sp,
+                    style = TextStyle(fontFeatureSettings = "tnum"))
+                Text(formatTime(duration), color = Color.White.copy(alpha = 0.39f), fontSize = 11.sp,
+                    style = TextStyle(fontFeatureSettings = "tnum"))
             }
         }
         Row(
-            horizontalArrangement = Arrangement.spacedBy(if (compact) 30.dp else 36.dp, Alignment.CenterHorizontally),
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 22.dp else 28.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth().padding(top = if (compact) 0.dp else 4.dp),
         ) {
-            PlayerButton("◀◀", 17.sp, mediaState.title.isNotBlank()) { MediaStateHolder.skipPrevious() }
-            PlayerButton(if (mediaState.isPlaying) "❚❚" else "▶", if (mediaState.isPlaying) 22.sp else 27.sp, mediaState.title.isNotBlank()) {
+            val enabled = mediaState.title.isNotBlank()
+            PlayerButton(PlayerIcon.Previous, "이전 곡", enabled, compact) { MediaStateHolder.skipPrevious() }
+            PlayerButton(
+                if (mediaState.isPlaying) PlayerIcon.Pause else PlayerIcon.Play,
+                if (mediaState.isPlaying) "일시정지" else "재생", enabled, compact,
+            ) {
                 MediaStateHolder.togglePlayback()
             }
-            PlayerButton("▶▶", 17.sp, mediaState.title.isNotBlank()) { MediaStateHolder.skipNext() }
+            PlayerButton(PlayerIcon.Next, "다음 곡", enabled, compact) { MediaStateHolder.skipNext() }
         }
     }
 }
 
+private enum class PlayerIcon(pathData: String) {
+    Previous("M6 5h2v14H6V5Zm3.5 7L19 5.5v13L9.5 12Z"),
+    Play("M8 5L19 12L8 19Z"),
+    Pause("M7 5h4v14H7V5Zm6 0h4v14h-4V5Z"),
+    Next("M16 5h2v14h-2V5ZM5 5.5 14.5 12 5 18.5v-13Z");
+
+    val path = PathParser().parsePathString(pathData).toPath()
+}
+
 @Composable
-private fun PlayerButton(label: String, size: androidx.compose.ui.unit.TextUnit, enabled: Boolean, onClick: () -> Unit) {
+private fun PlayerButton(icon: PlayerIcon, label: String, enabled: Boolean, compact: Boolean, onClick: () -> Unit) {
+    val primary = icon == PlayerIcon.Play || icon == PlayerIcon.Pause
+    val touchSize = if (primary) 46.dp else 40.dp
     Box(
         modifier = Modifier
-            .size(42.dp)
+            .size(if (compact) touchSize - 6.dp else touchSize)
             .clip(CircleShape)
-            .clickable(enabled = enabled, onClick = onClick),
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, color = Color.White.copy(alpha = if (enabled) 0.88f else 0.25f), fontSize = size, fontWeight = FontWeight.Bold)
+        Canvas(Modifier.size(if (primary) 29.dp else 21.dp)) {
+            val factor = size.width / 24f
+            scale(factor, factor, pivot = Offset.Zero) {
+                drawPath(icon.path, Color.White.copy(alpha = if (!enabled) 0.25f else if (primary) 1f else 0.72f))
+            }
+        }
     }
 }
 
