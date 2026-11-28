@@ -109,6 +109,7 @@ class FloatingLyricsService : Service() {
     private lateinit var playPauseButton: Button
     private lateinit var offsetView: TextView
     private var lyrics: List<LyricLine> = emptyList()
+    private var lyricsStatus: LyricsResult? = null
     private var lyricJob: Job? = null
     private var lastCurrentLine = ""
     private var lastNextLine = ""
@@ -155,16 +156,19 @@ class FloatingLyricsService : Service() {
                 .collectLatest { track ->
                 lyricJob?.cancel()
                 lyrics = emptyList()
+                lyricsStatus = null
                 lastCurrentLine = ""
                 lastNextLine = ""
                 if (track.title.isNotBlank()) {
                     lyricJob = scope.launch {
-                        lyrics = (LyricsRepository.fetchSyncedLyrics(
+                        val result = LyricsRepository.fetchSyncedLyrics(
                             trackName = track.title,
                             artistName = track.artist,
                             albumName = track.album,
                             durationMs = track.durationMs,
-                        ) as? LyricsResult.Synced)?.lines.orEmpty()
+                        )
+                        lyricsStatus = result
+                        lyrics = (result as? LyricsResult.Synced)?.lines.orEmpty()
                     }
                 }
             }
@@ -181,14 +185,19 @@ class FloatingLyricsService : Service() {
         val state = MediaStateHolder.state.value
         val positionMs = (state.interpolatedPositionMs() + SyncOffsetStore.offsetMs.value)
             .coerceAtLeast(0L)
+        val plain = (lyricsStatus as? LyricsResult.Synced)?.hasTiming == false
         val activeIndex = lyrics.indexOfLast { positionMs >= it.startTimeMs }
         val currentText = when {
             state.title.isBlank() -> "재생 중인 곡이 없습니다"
+            plain -> "전체 가사는 앱에서 볼 수 있어요"
+            lyricsStatus is LyricsResult.Instrumental -> "연주곡입니다"
+            lyricsStatus is LyricsResult.NotFound -> "가사를 찾지 못했습니다"
+            lyricsStatus is LyricsResult.Failed -> "가사를 불러오지 못했습니다"
             lyrics.isEmpty() -> "동기화 가사를 찾는 중…"
             activeIndex < 0 -> lyrics.first().text
             else -> lyrics[activeIndex].text
         }
-        val nextText = lyrics.getOrNull(activeIndex + 1)?.text.orEmpty()
+        val nextText = if (plain) "" else lyrics.getOrNull(activeIndex + 1)?.text.orEmpty()
         val offset = SyncOffsetStore.offsetMs.value
         if (currentText != lastCurrentLine) {
             currentLineView.text = currentText
